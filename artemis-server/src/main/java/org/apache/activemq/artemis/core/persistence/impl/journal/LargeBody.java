@@ -114,7 +114,9 @@ public class LargeBody {
    public synchronized void deleteFile() {
       try {
          this.deleted = true;
-         validateFile();
+         // The file handle is all it takes to delete the file. Opening the file would create it again when it is
+         // already gone, and it would turn a file that cannot be created into a critical error.
+         ensureFileExists(false);
          releaseResources(false, false);
          storageManager.deleteLargeMessageBody(message);
       } catch (Exception e) {
