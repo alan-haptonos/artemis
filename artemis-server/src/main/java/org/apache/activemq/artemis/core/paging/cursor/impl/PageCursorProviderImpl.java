@@ -59,6 +59,9 @@ public class PageCursorProviderImpl implements PageCursorProvider {
 
    protected volatile boolean cleanupEnabled = true;
 
+   // Set while a cleanup that came from scheduleCleanup() runs, which is the cleanup that disableCleanup() stops
+   private volatile boolean scheduledCleanupRunning;
+
    // We can't call cleanup before counters were rebuilt
    // as they will determine if a subscription is empty or not
    protected volatile boolean rebuildDone = true;
@@ -185,7 +188,12 @@ public class PageCursorProviderImpl implements PageCursorProvider {
          storageManager.setContext(storageManager.newSingleThreadContext());
          try {
             if (cleanupEnabled) {
-               cleanup();
+               scheduledCleanupRunning = true;
+               try {
+                  cleanup();
+               } finally {
+                  scheduledCleanupRunning = false;
+               }
             }
          } finally {
             storageManager.clearContext();
@@ -270,6 +278,13 @@ public class PageCursorProviderImpl implements PageCursorProvider {
       // I tried to simplify the locks but each PageStore has its own lock, so this was the best option
       // I found in order to fix https://issues.apache.org/jira/browse/ARTEMIS-3054
       try (ArtemisCloseable readLock = storageManager.closeableReadLock()) {
+         if (scheduledCleanupRunning && !cleanupEnabled) {
+            // A replication sync disables the cleanup while it holds the lock this was waiting for, and by then it has
+            // listed the pages it is going to send. These pages cannot be deleted before the sync is done.
+            logger.debug("Cleanup was disabled on address {} while waiting for the storage lock", pagingStore.getAddress());
+            return;
+         }
+
          while (true) {
             if (pagingStore.writeLock(1_000)) {
                break;
@@ -330,8 +345,16 @@ public class PageCursorProviderImpl implements PageCursorProvider {
             logger.trace("<<<< Cleanup end on {}", pagingStore.getAddress());
             pagingStore.writeUnlock();
          }
+
+         // Still under the storage lock: a replication sync that starts from now on does not send these pages
+         pagingStore.deletingPages(depagedPages);
       }
-      finishCleanup(depagedPages);
+
+      try {
+         finishCleanup(depagedPages);
+      } finally {
+         pagingStore.pagesDeleted(depagedPages);
+      }
 
    }
 

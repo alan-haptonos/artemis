@@ -35,6 +35,7 @@ import java.util.function.Consumer;
 
 import org.apache.activemq.artemis.api.core.Message;
 import org.apache.activemq.artemis.api.core.SimpleString;
+import org.apache.activemq.artemis.core.io.IOCallback;
 import org.apache.activemq.artemis.core.io.SequentialFile;
 import org.apache.activemq.artemis.core.io.SequentialFileFactory;
 import org.apache.activemq.artemis.core.paging.PageTransactionInfo;
@@ -66,6 +67,7 @@ import org.apache.activemq.artemis.utils.FutureLatch;
 import org.apache.activemq.artemis.utils.SimpleFutureImpl;
 import org.apache.activemq.artemis.utils.SizeAwareMetric;
 import org.apache.activemq.artemis.utils.actors.ArtemisExecutor;
+import org.apache.activemq.artemis.utils.collections.ConcurrentLongHashSet;
 import org.apache.activemq.artemis.utils.runnables.AtomicRunnable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -151,6 +153,9 @@ public class PagingStoreImpl implements PagingStore {
    private long numberOfPages;
 
    private long firstPageId;
+
+   // Pages that were taken out of the store and whose files are still to be deleted
+   private final ConcurrentLongHashSet pagesBeingDeleted = new ConcurrentLongHashSet();
 
    private volatile long currentPageId;
 
@@ -1222,8 +1227,11 @@ public class PagingStoreImpl implements PagingStore {
             // The current page is empty... which means we reached the end of the pages
             if (returnPage.getNumberOfMessages() == 0 && !hasPendingIO()) {
                stopPaging();
+               final List<Page> emptyPage = Collections.singletonList(returnPage);
+               deletingPages(emptyPage);
                returnPage.open(true);
                returnPage.delete(null);
+               pagesDeleted(emptyPage);
 
                // This will trigger this address to exit the page mode,
                // and this will make Apache Artemis start using the journal again
@@ -1913,13 +1921,40 @@ public class PagingStoreImpl implements PagingStore {
          SequentialFileFactory factory = fileFactory;
          if (factory != null) {
             for (String fileName : factory.listFiles("page")) {
-               ids.add(getPageIdFromFileName(fileName));
+               int id = getPageIdFromFileName(fileName);
+               if (!pagesBeingDeleted.contains(id)) {
+                  ids.add(id);
+               }
             }
          }
          return ids;
       } finally {
          readUnlock();
       }
+   }
+
+   @Override
+   public void deletingPages(Collection<Page> pages) {
+      pages.forEach(page -> pagesBeingDeleted.add(page.getPageId()));
+   }
+
+   @Override
+   public void pagesDeleted(Collection<Page> pages) {
+      if (pages.isEmpty()) {
+         return;
+      }
+      // the files are deleted after what the caller has pending on the storage, and this comes right after them
+      storageManager.afterCompleteOperations(new IOCallback() {
+         @Override
+         public void done() {
+            pages.forEach(page -> pagesBeingDeleted.remove(page.getPageId()));
+         }
+
+         @Override
+         public void onError(int errorCode, String errorMessage) {
+            done();
+         }
+      });
    }
 
    @Override

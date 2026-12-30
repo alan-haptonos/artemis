@@ -260,6 +260,21 @@ public interface PagingStore extends ActiveMQComponent, RefCountMessageListener 
    Collection<Integer> getCurrentIds() throws Exception;
 
    /**
+    * Tells the store that these pages, which were taken out of it, are about to have their files deleted. From now on
+    * the pages are left out of {@link #getCurrentIds()}, so that a replication sync does not read a file while it is
+    * being deleted. This is to be called before releasing the locks under which the pages were taken out of the store.
+    */
+   default void deletingPages(Collection<Page> pages) {
+   }
+
+   /**
+    * Tells the store that the delete of these pages was asked for. The files are deleted after the operations the
+    * caller has pending on the storage, and that is when the store forgets about the pages.
+    */
+   default void pagesDeleted(Collection<Page> pages) {
+   }
+
+   /**
     * Sends the pages with given IDs to the {@link ReplicationManager}.
     * <p>
     * Sending is done here to avoid exposing the internal {@link org.apache.activemq.artemis.core.io.SequentialFile}s.
