@@ -69,6 +69,7 @@ import org.apache.activemq.artemis.journal.ActiveMQJournalBundle;
 import org.apache.activemq.artemis.spi.core.protocol.RemotingConnection;
 import org.apache.activemq.artemis.utils.ArtemisCloseable;
 import org.apache.activemq.artemis.utils.ExecutorFactory;
+import org.apache.activemq.artemis.utils.collections.ConcurrentLongHashSet;
 import org.apache.activemq.artemis.utils.critical.CriticalAnalyzer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -92,6 +93,13 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
    protected String largeMessagesDirectory;
 
    protected ReplicationManager replicator;
+
+   /**
+    * Large messages whose file is being removed by a task that is already scheduled. A backup that starts its
+    * synchronization in the meantime must not be sent these files: reading a file while it is being removed fails on
+    * some file systems, and the backup is told about the removal anyway.
+    */
+   private final ConcurrentLongHashSet largeMessagesBeingDeleted = new ConcurrentLongHashSet();
 
    public JournalStorageManager(final Configuration config,
                                 final CriticalAnalyzer analyzer,
@@ -485,10 +493,17 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
          return;
       }
 
+      final long messageID = largeServerMessage.toMessage().getMessageID();
+
+      // This has to come before looking for a synchronization: a synchronization that starts later will leave the
+      // file out, and one that has already started is noticed right below.
+      largeMessagesBeingDeleted.add(messageID);
+
       if (largeServerMessage.toMessage().isDurable() && isReplicated()) {
          try (ArtemisCloseable lock = closeableReadLock()) {
             if (isReplicated() && replicator.isSynchronizing()) {
-               largeMessagesToDelete.put(largeServerMessage.toMessage().getMessageID(), largeServerMessage);
+               largeMessagesToDelete.put(messageID, largeServerMessage);
+               largeMessagesBeingDeleted.remove(messageID);
                return;
             }
          }
@@ -497,12 +512,14 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
          try {
             try (ArtemisCloseable lock = closeableReadLock()) {
                if (replicator != null) {
-                  replicator.largeMessageDelete(largeServerMessage.toMessage().getMessageID(), JournalStorageManager.this);
+                  replicator.largeMessageDelete(messageID, JournalStorageManager.this);
                }
                file.delete();
             }
          } catch (Exception e) {
-            ActiveMQServerLogger.LOGGER.journalErrorDeletingMessage(largeServerMessage.toMessage().getMessageID(), e);
+            ActiveMQServerLogger.LOGGER.journalErrorDeletingMessage(messageID, e);
+         } finally {
+            largeMessagesBeingDeleted.remove(messageID);
          }
       };
 
@@ -518,7 +535,7 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
 
          @Override
          public void onError(int errorCode, String errorMessage) {
-
+            largeMessagesBeingDeleted.remove(messageID);
          }
       });
    }
@@ -766,7 +783,7 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
 
       for (String filename : filenames) {
          long id = getLargeMessageIdFromFilename(filename);
-         if (!largeMessagesToDelete.containsKey(id)) {
+         if (!largeMessagesToDelete.containsKey(id) && !largeMessagesBeingDeleted.contains(id)) {
             SequentialFile seqFile = largeMessagesFactory.createSequentialFile(filename);
             long size = seqFile.size();
             largeMessages.put(id, new Pair<>(filename, size));

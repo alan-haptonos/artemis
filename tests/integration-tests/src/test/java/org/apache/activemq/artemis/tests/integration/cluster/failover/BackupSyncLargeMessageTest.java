@@ -19,6 +19,7 @@ package org.apache.activemq.artemis.tests.integration.cluster.failover;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.util.Set;
@@ -36,7 +37,11 @@ import org.apache.activemq.artemis.api.core.client.ClientMessage;
 import org.apache.activemq.artemis.api.core.client.ClientProducer;
 import org.apache.activemq.artemis.api.core.client.ClientSession;
 import org.apache.activemq.artemis.core.client.impl.ServerLocatorInternal;
+import org.apache.activemq.artemis.core.persistence.OperationContext;
+import org.apache.activemq.artemis.core.persistence.StorageManager;
+import org.apache.activemq.artemis.core.persistence.impl.journal.LargeServerMessageImpl;
 import org.apache.activemq.artemis.tests.util.ActiveMQTestBase;
+import org.apache.activemq.artemis.tests.util.Wait;
 import org.apache.activemq.artemis.utils.RandomUtil;
 import org.junit.jupiter.api.Test;
 
@@ -105,6 +110,45 @@ public class BackupSyncLargeMessageTest extends BackupSyncJournalTest {
       assertEquals(primaryLM, backupLM, "primary and backup should have the same files ");
       assertEquals(getNumberOfMessages() / 2, backupLM.size(), "we really ought to delete these after delivery: " + backupLM);
       assertEquals(getNumberOfMessages() / 2, getAllMessageFileIds(backupLMdir).size(), "we really ought to delete these after delivery");
+   }
+
+   /**
+    * The file of a large message is removed by a task that runs some time after the message is gone. A backup that
+    * arrives in between must not be sent that file: the primary would be reading the file while removing it, which
+    * fails on file systems that do not allow a file being removed to be opened.
+    */
+   @Test
+   public void testLargeMessageWaitingToBeDeletedIsNotSynchronized() throws Exception {
+      File backupLMdir = new File(backupServer.getServer().getConfiguration().getLargeMessagesDirectory());
+      File primaryLMDir = new File(primaryServer.getServer().getConfiguration().getLargeMessagesDirectory());
+      StorageManager storageManager = primaryServer.getServer().getStorageManager();
+
+      final long messageID = storageManager.generateID();
+      LargeServerMessageImpl largeMessage = new LargeServerMessageImpl(storageManager);
+      largeMessage.setMessageID(messageID);
+      largeMessage.setDurable(true);
+      largeMessage.addBytes(new byte[1024]);
+      largeMessage.releaseResources(true, false);
+      assertTrue(getAllMessageFileIds(primaryLMDir).contains(messageID));
+
+      // the file is only removed after everything this thread has pending on the storage is done
+      OperationContext context = storageManager.getContext();
+      context.storeLineUp();
+      try {
+         largeMessage.deleteFile();
+
+         startBackupFinishSyncing();
+
+         assertTrue(getAllMessageFileIds(primaryLMDir).contains(messageID), "the file was not supposed to be removed yet");
+         assertFalse(getAllMessageFileIds(backupLMdir).contains(messageID), "a file that is about to be removed was sent to the backup");
+      } finally {
+         context.done();
+      }
+
+      Wait.assertTrue(() -> !getAllMessageFileIds(primaryLMDir).contains(messageID), 5000);
+      Wait.assertTrue(() -> !getAllMessageFileIds(backupLMdir).contains(messageID), 5000);
+      assertTrue(primaryServer.getServer().isStarted());
+      assertTrue(backupServer.getServer().isStarted());
    }
 
    /**
