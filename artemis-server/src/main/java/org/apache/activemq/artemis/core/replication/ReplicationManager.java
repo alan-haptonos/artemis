@@ -182,6 +182,7 @@ public final class ReplicationManager implements ActiveMQComponent {
    private final ReadyListener onResume;
    private boolean isFlushing;
    private boolean awaitingResume;
+   private volatile boolean tokensCleared;
 
    public ReplicationManager(ActiveMQServer server,
                              CoreRemotingConnection remotingConnection,
@@ -391,6 +392,8 @@ public final class ReplicationManager implements ActiveMQComponent {
       }
 
       if (clearTokens) {
+         // set before clearing: a token added after this point is cleared by the one adding it
+         tokensCleared = true;
          clearReplicationTokens();
       }
 
@@ -579,6 +582,10 @@ public final class ReplicationManager implements ActiveMQComponent {
          }
       } finally {
          isFlushing = false;
+         if (tokensCleared) {
+            // stop() may have cleared the tokens before the ones above were added: no reply will arrive for them
+            clearReplicationTokens();
+         }
       }
    }
 
