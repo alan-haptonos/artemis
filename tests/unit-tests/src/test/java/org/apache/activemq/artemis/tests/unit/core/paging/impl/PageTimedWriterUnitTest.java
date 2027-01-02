@@ -229,6 +229,10 @@ public class PageTimedWriterUnitTest extends ArtemisTestCase {
          if (useReplication.get()) {
             OperationContext ctx = OperationContextImpl.getContext();
             if (ctx != null) {
+               // same as the real manager, which lines the context up only when asked to
+               if (a.<Boolean>getArgument(3)) {
+                  ctx.replicationLineUp();
+               }
                ctx.replicationDone();
             }
          }
@@ -612,6 +616,50 @@ public class PageTimedWriterUnitTest extends ArtemisTestCase {
       useReplication.set(true);
       allowRunning.countDown();
       assertTrue(latch.await(10, TimeUnit.SECONDS));
+   }
+
+   // add a task while not replicating, process it when is now replicating, then use the same context again
+   @Test
+   public void testCompletionAfterEnableReplica() throws Exception {
+      CountDownLatch latch = new CountDownLatch(1);
+
+      useReplication.set(false);
+
+      OperationContextImpl.setContext(context);
+      assertTrue(realJournalStorageManager.addToPage(pageStore, createMessage(), null, Mockito.mock(RouteContextList.class)));
+
+      context.executeOnCompletion(new IOCallback() {
+         @Override
+         public void done() {
+            latch.countDown();
+         }
+
+         @Override
+         public void onError(int errorCode, String errorMessage) {
+         }
+      });
+
+      useReplication.set(true);
+      allowRunning.countDown();
+      assertTrue(latch.await(10, TimeUnit.SECONDS));
+
+      OperationContextImpl impl = (OperationContextImpl) context;
+      logger.debug("context after the write: {}", impl);
+
+      // nothing is pending on the context, the next completion has no reason to wait
+      CountDownLatch nextCompletion = new CountDownLatch(1);
+      context.executeOnCompletion(new IOCallback() {
+         @Override
+         public void done() {
+            nextCompletion.countDown();
+         }
+
+         @Override
+         public void onError(int errorCode, String errorMessage) {
+         }
+      });
+      assertTrue(nextCompletion.await(10, TimeUnit.SECONDS), "completion is waiting although nothing is pending: " + context);
+      assertEquals(impl.getReplicationLineUpField(), impl.getReplicated(), "replication replies counted without being expected");
    }
 
    @Test

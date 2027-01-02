@@ -437,7 +437,9 @@ public class JournalStorageManager extends AbstractJournalStorageManager {
       if (isReplicated()) {
          try (ArtemisCloseable lock = closeableReadLock()) {
             if (isReplicated()) {
-               replicator.pageWrite(address, message, pageNumber, storageUp);
+               // the reply to this packet is counted on the context: when the write was not contemplated as
+               // replicated nothing was lined up for it, so it has to be lined up now
+               replicator.pageWrite(address, message, pageNumber, storageUp || !originallyReplicated);
             } else {
                if (originallyReplicated) {
                   // this is a case where we originally contemplated as replicated, so we have to discount it in case it is not any more
