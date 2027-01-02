@@ -469,6 +469,8 @@ public abstract class AbstractJournalStorageManager extends CriticalComponentImp
 
       if (tryLock) {
          if (!storageManagerLock.readLock().tryLock()) {
+            // nothing was entered: without closing the measure it would stay open and expire
+            measure.close();
             return null;
          }
       } else {
